@@ -11,13 +11,14 @@ use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
 const MODEL: &str = "claude-sonnet-5-5";
 const IDS: &[u8] = include_bytes!("../usb.ids");
 
-// prompt
-#[cfg(target_os = "macos")]
-const SYSTEM: &str = include_str!("../prompts/macos.txt");
-#[cfg(target_os = "linux")]
-const SYSTEM: &str = include_str!("../prompts/linux.txt");
-#[cfg(target_os = "windows")]
-const SYSTEM: &str = include_str!("../prompts/windows.txt");
+const SYSTEM: &str = "you are octoport, running on the user's mac. \
+hardware gets plugged into this mac and your job is to make it do whatever the user asks. \
+every message comes with the list of usb devices plugged in right now. \
+for anything that isn't usb (displays, audio, bluetooth) look it up yourself, e.g. with system_profiler. \
+use the run tool to write and run bash or python3 scripts. keep them short. \
+scripts that need to keep going (a window, a loop) are fine: after 15 seconds they're left running in the background and you get the output so far. \
+if something fails, read the error and fix it. \
+when you're done, reply in one or two short sentences.";
 
 type Devices = Arc<Mutex<HashMap<nusb::DeviceId, String>>>;
 type Input = Lines<BufReader<Stdin>>;
