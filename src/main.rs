@@ -21,7 +21,6 @@ if something fails, read the error and fix it. \
 when you're done, reply in one or two short sentences.";
 
 type Devices = Arc<Mutex<HashMap<nusb::DeviceId, String>>>;
-type Displays = Arc<Mutex<Vec<String>>>;
 type Input = Lines<BufReader<Stdin>>;
 
 struct UsbIds {
@@ -32,7 +31,6 @@ struct UsbIds {
 #[tokio::main]
 async fn main() {
     let key = std::fs::read_to_string("api.txt").expect("put your api key in api.txt").trim().to_string();
-    let auto = std::env::args().any(|arg| arg == "--auto");
     let ids = load_ids();
     let devices: Devices = Arc::new(Mutex::new(HashMap::new()));
 
@@ -43,26 +41,15 @@ async fn main() {
         devices.lock().unwrap().insert(dev.id(), name);
     }
 
-    let displays: Displays = Arc::new(Mutex::new(list_displays()));
-    for name in displays.lock().unwrap().iter() {
-        println!("  display: {}", name);
-    }
-
     // watch
     let watched = devices.clone();
     std::thread::spawn(move || watch(watched, ids));
-    let watched = displays.clone();
-    std::thread::spawn(move || watch_displays(watched));
 
     let client = reqwest::Client::new();
     let mut history: Vec<Value> = Vec::new();
     let mut input = BufReader::new(tokio::io::stdin()).lines();
 
-    println!("\noctoport is watching. plug stuff in and tell me what to do.");
-    if auto {
-        println!("auto mode: scripts run without asking, unless they look risky.");
-    }
-    println!();
+    println!("\noctoport is watching. plug stuff in and tell me what to do.\n");
 
     loop {
         prompt("> ");
@@ -72,13 +59,7 @@ async fn main() {
         }
 
         let plugged: Vec<String> = devices.lock().unwrap().values().cloned().collect();
-        let screens = displays.lock().unwrap().join("\n");
-        let message = format!(
-            "usb devices plugged in:\n{}\n\ndisplays connected:\n{}\n\n{}",
-            plugged.join("\n"),
-            screens,
-            line
-        );
+        let message = format!("usb devices plugged in:\n{}\n\n{}", plugged.join("\n"), line);
         history.push(json!({ "role": "user", "content": message }));
 
         // agent
@@ -99,7 +80,7 @@ async fn main() {
                 match block["type"].as_str() {
                     Some("text") => println!("\n{}\n", block["text"].as_str().unwrap_or("")),
                     Some("tool_use") => {
-                        let output = run(&block["input"], &mut input, auto).await;
+                        let output = run(&block["input"], &mut input).await;
                         results.push(json!({
                             "type": "tool_result",
                             "tool_use_id": block["id"],
@@ -151,14 +132,14 @@ async fn ask(client: &reqwest::Client, key: &str, history: &[Value]) -> Value {
         .unwrap()
 }
 
-async fn run(input: &Value, lines: &mut Input, auto: bool) -> String {
+async fn run(input: &Value, lines: &mut Input) -> String {
     let language = input["language"].as_str().unwrap_or("bash");
     let code = input["code"].as_str().unwrap_or("");
 
     println!("--- {} ---\n{}\n---", language, code);
 
-    // confirm
-    if !auto || risky(code) {
+    // risky
+    if risky(code) {
         prompt("run it? [enter = yes, n = no] ");
         let answer = lines.next_line().await.unwrap().unwrap_or_default();
         if answer.trim() == "n" {
@@ -218,48 +199,6 @@ fn watch(devices: Devices, ids: UsbIds) {
             }
         }
     }
-}
-
-fn watch_displays(displays: Displays) {
-    loop {
-        std::thread::sleep(Duration::from_secs(2));
-        let now = list_displays();
-
-        let mut known = displays.lock().unwrap();
-        for name in &now {
-            if !known.contains(name) {
-                println!("\n+ display: {}", name);
-            }
-        }
-        for name in known.iter() {
-            if !now.contains(name) {
-                println!("\n- display: {}", name);
-            }
-        }
-        *known = now;
-    }
-}
-
-fn list_displays() -> Vec<String> {
-    let Ok(out) = std::process::Command::new("system_profiler")
-        .args(["SPDisplaysDataType", "-json"])
-        .output()
-    else {
-        return Vec::new();
-    };
-
-    let info: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    let mut names = Vec::new();
-
-    for gpu in info["SPDisplaysDataType"].as_array().into_iter().flatten() {
-        for screen in gpu["spdisplays_ndrvs"].as_array().into_iter().flatten() {
-            if let Some(name) = screen["_name"].as_str() {
-                names.push(name.to_string());
-            }
-        }
-    }
-
-    names
 }
 
 fn describe(dev: &nusb::DeviceInfo, ids: &UsbIds) -> String {
