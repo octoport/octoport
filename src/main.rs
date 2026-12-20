@@ -1,6 +1,27 @@
 use std::collections::HashMap;
-use futures_lite::StreamExt;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_lite::stream;
 use nusb::hotplug::HotplugEvent;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
+
+const MODEL: &str = "claude-sonnet-5-5";
+const IDS: &[u8] = include_bytes!("../usb.ids");
+
+const SYSTEM: &str = "you are octoport, running on the user's mac. \
+hardware gets plugged into this mac and your job is to make it do whatever the user asks. \
+every message comes with the list of usb devices plugged in right now. \
+for anything that isn't usb (displays, audio, bluetooth) look it up yourself, e.g. with system_profiler. \
+use the run tool to write and run bash or python3 scripts. keep them short. \
+scripts that need to keep going (a window, a loop) are fine: after 15 seconds they're left running in the background and you get the output so far. \
+if something fails, read the error and fix it. \
+when you're done, reply in one or two short sentences.";
+
+type Devices = Arc<Mutex<HashMap<nusb::DeviceId, String>>>;
+type Input = Lines<BufReader<Stdin>>;
 
 struct UsbIds {
     vendors: HashMap<u16, String>,
@@ -9,27 +30,159 @@ struct UsbIds {
 
 #[tokio::main]
 async fn main() {
-    let ids = load_ids("usb.ids");
-    let mut plugged: HashMap<nusb::DeviceId, String> = HashMap::new();
+    let key = std::fs::read_to_string("api.txt").expect("put your api key in api.txt").trim().to_string();
+    let ids = load_ids();
+    let devices: Devices = Arc::new(Mutex::new(HashMap::new()));
 
+    // scan
     for dev in nusb::list_devices().await.unwrap() {
         let name = describe(&dev, &ids);
-        println!("already here: {}", name);
-        plugged.insert(dev.id(), name);
+        println!("  {}", name);
+        devices.lock().unwrap().insert(dev.id(), name);
     }
 
-    let mut watch = nusb::watch_devices().unwrap();
+    // watch
+    let watched = devices.clone();
+    std::thread::spawn(move || watch(watched, ids));
 
-    while let Some(event) = watch.next().await {
+    let client = reqwest::Client::new();
+    let mut history: Vec<Value> = Vec::new();
+    let mut input = BufReader::new(tokio::io::stdin()).lines();
+
+    println!("\noctoport is watching. plug stuff in and tell me what to do.\n");
+
+    loop {
+        prompt("> ");
+        let Some(line) = input.next_line().await.unwrap() else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        let plugged: Vec<String> = devices.lock().unwrap().values().cloned().collect();
+        let message = format!("usb devices plugged in:\n{}\n\n{}", plugged.join("\n"), line);
+        history.push(json!({ "role": "user", "content": message }));
+
+        // agent
+        for _ in 0..10 {
+            let reply = ask(&client, &key, &history).await;
+
+            if let Some(err) = reply.get("error") {
+                println!("api error: {}", err["message"]);
+                history.clear();
+                break;
+            }
+
+            let content = reply["content"].clone();
+            history.push(json!({ "role": "assistant", "content": content }));
+
+            let mut results = Vec::new();
+            for block in content.as_array().unwrap() {
+                match block["type"].as_str() {
+                    Some("text") => println!("\n{}\n", block["text"].as_str().unwrap_or("")),
+                    Some("tool_use") => {
+                        let output = run(&block["input"], &mut input).await;
+                        results.push(json!({
+                            "type": "tool_result",
+                            "tool_use_id": block["id"],
+                            "content": output,
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+
+            if results.is_empty() {
+                break;
+            }
+            history.push(json!({ "role": "user", "content": results }));
+        }
+    }
+}
+
+async fn ask(client: &reqwest::Client, key: &str, history: &[Value]) -> Value {
+    let body = json!({
+        "model": MODEL,
+        "max_tokens": 4096,
+        "system": SYSTEM,
+        "tools": [{
+            "name": "run",
+            "description": "run a bash or python3 script on this mac and get back what it printed",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "language": { "type": "string", "enum": ["bash", "python"] },
+                    "code": { "type": "string" }
+                },
+                "required": ["language", "code"]
+            }
+        }],
+        "messages": history,
+    });
+
+    client
+        .post("https://api.anthropic.com/v1/messages")
+        .header("x-api-key", key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn run(input: &Value, lines: &mut Input) -> String {
+    let language = input["language"].as_str().unwrap_or("bash");
+    let code = input["code"].as_str().unwrap_or("");
+
+    println!("--- {} ---\n{}\n---", language, code);
+    prompt("run it? [enter = yes, n = no] ");
+    let answer = lines.next_line().await.unwrap().unwrap_or_default();
+    if answer.trim() == "n" {
+        return "the user said no to running this".to_string();
+    }
+
+    // files
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    let ext = if language == "python" { "py" } else { "sh" };
+    let script = std::env::temp_dir().join(format!("octoport-{}.{}", stamp, ext));
+    let log = std::env::temp_dir().join(format!("octoport-{}.log", stamp));
+    std::fs::write(&script, code).unwrap();
+    let out = std::fs::File::create(&log).unwrap();
+
+    let program = if language == "python" { "python3" } else { "bash" };
+    let mut child = tokio::process::Command::new(program)
+        .arg(&script)
+        .env("PYTHONUNBUFFERED", "1")
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .spawn()
+        .unwrap();
+
+    let status = match tokio::time::timeout(Duration::from_secs(15), child.wait()).await {
+        Ok(Ok(status)) => format!("finished ({})", status),
+        _ => format!("still running in the background (pid {})", child.id().unwrap_or(0)),
+    };
+
+    let printed = std::fs::read_to_string(&log).unwrap_or_default();
+    let printed = last_chars(&printed, 4000);
+    println!("[{}]\n{}", status, printed);
+
+    format!("{}\noutput:\n{}", status, printed)
+}
+
+fn watch(devices: Devices, ids: UsbIds) {
+    for event in stream::block_on(nusb::watch_devices().unwrap()) {
         match event {
             HotplugEvent::Connected(dev) => {
                 let name = describe(&dev, &ids);
-                println!("+ {}", name);
-                plugged.insert(dev.id(), name);
+                println!("\n+ {}", name);
+                devices.lock().unwrap().insert(dev.id(), name);
             }
             HotplugEvent::Disconnected(id) => {
-                if let Some(name) = plugged.remove(&id) {
-                    println!("- {}", name);
+                if let Some(name) = devices.lock().unwrap().remove(&id) {
+                    println!("\n- {}", name);
                 }
             }
         }
@@ -92,9 +245,8 @@ fn kind(class: u8, protocol: u8) -> &'static str {
     }
 }
 
-fn load_ids(path: &str) -> UsbIds {
-    let bytes = std::fs::read(path).unwrap();
-    let text = String::from_utf8_lossy(&bytes);
+fn load_ids() -> UsbIds {
+    let text = String::from_utf8_lossy(IDS);
 
     let mut ids = UsbIds {
         vendors: HashMap::new(),
@@ -128,4 +280,15 @@ fn parse_line(line: &str) -> Option<(u16, String)> {
     let (id, name) = line.split_once("  ")?;
     let id = u16::from_str_radix(id, 16).ok()?;
     Some((id, name.trim().to_string()))
+}
+
+fn last_chars(text: &str, n: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let start = chars.len().saturating_sub(n);
+    chars[start..].iter().collect()
+}
+
+fn prompt(text: &str) {
+    print!("{}", text);
+    std::io::stdout().flush().unwrap();
 }
