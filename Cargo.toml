@@ -1,6 +1,6 @@
 [package]
 name = "octoport"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 edition = "2024"
 description = "let an ai control the hardware plugged into your computer"
 license = "MIT"

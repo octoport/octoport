@@ -11,3 +11,20 @@ some uses include plugging in a tv to a rasberry pi 5 with octoport running and 
 most closed source/extremely proprietry hardware doesnt work but most things do work pretty well
 
 tldr the harness for hardware and ai
+
+
+### install
+
+mac:
+
+```
+brew install octoport/tap/octoport
+```
+
+linux / raspberry pi:
+
+```
+curl -LsSf https://github.com/octoport/octoport/releases/download/v0.1.1-alpha/octoport-installer.sh | sh
+```
+
+then run `octoport`

@@ -422,7 +422,7 @@ pub async fn run(input: &Value, lines: &mut Input) -> String {
     if risky(code) {
         prompt("run it? [enter = yes, n = no] ");
         let answer = lines.next_line().await.unwrap().unwrap_or_default();
-        if answer.trim() == "n" {
+        if answer.trim().to_lowercase().starts_with('n') {
             return "the user said no to running this".to_string();
         }
     }
