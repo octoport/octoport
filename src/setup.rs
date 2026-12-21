@@ -1,4 +1,3 @@
-use std::io::Write;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
@@ -46,26 +45,38 @@ fn save(config: &Config) {
     }
 }
 
-pub async fn run() -> Config {
-    println!("\nwelcome to octoport. first, pick a brain:\n");
-    println!("  1. anthropic    best results, needs an api key");
-    println!("  2. openrouter   lots of models, needs an api key");
-    println!("  3. ollama       free and local, no key\n");
+const LOGO: &str = "
+⠀⠀⠀⠀⢀⣠⣴⡶⠿⠿⠿⠷⣶⣤⡀
+⠀⠀⣠⣶⠟⠋⠁⠀⠀⠀⠀⠀⠀⠉⠻⢷⣄
+⢀⣾⠟⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⠀⠙⣷⡄
+⣼⡏⠀⠀⠀⠶⠆⠀⠀⠀⠀⠀⠀⠘⠛⠀⠀⠈⣿⡀
+⢿⡇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢠⣿⠁
+⠈⢿⣦⣤⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣤⣴⡿⠃
+⠀⢀⣨⣿⠿⠃⢠⣤⠀⠀⠀⠀⠀⠀⢿⣯⣤⣀⡀
+⠀⣾⠏⠀⠀⢠⣿⡏⠀⠀⠀⣿⣧⠀⠀⠀⠉⠙⢻⣧
+⠀⢿⣦⣤⣴⠟⢻⣇⠀⠀⣸⡟⠻⣷⣤⣤⣤⣴⡾⠋
+⠀⠀⠀⠀⠀⠀⠈⠻⣶⡾⠛⠀⠀⠀⠉⠉⠉⠁
+";
 
-    let config = loop {
-        match ask("pick 1, 2 or 3: ").as_str() {
-            "1" => break anthropic().await,
-            "2" => break openrouter(),
-            "3" => match ollama().await {
-                Some(config) => break config,
-                None => std::process::exit(1),
-            },
-            _ => println!("type 1, 2 or 3"),
-        }
+pub async fn run() -> Config {
+    println!("{}", LOGO);
+    cliclack::intro("octoport setup").unwrap();
+
+    let provider = cliclack::select("pick a brain")
+        .item("anthropic", "anthropic", "best results, needs a key")
+        .item("openrouter", "openrouter", "lots of models, needs a key")
+        .item("ollama", "ollama", "free and local, no key")
+        .interact()
+        .unwrap_or_else(|_| cancel());
+
+    let config = match provider {
+        "anthropic" => anthropic().await,
+        "openrouter" => openrouter(),
+        _ => ollama().await,
     };
 
     save(&config);
-    println!("\nsaved to ~/.octoport/config.json. run `octoport setup` any time to change it.\n");
+    cliclack::outro("all set. saved to ~/.octoport, run `octoport setup` to change it").unwrap();
     config
 }
 
@@ -73,9 +84,14 @@ async fn anthropic() -> Config {
     let client = reqwest::Client::new();
 
     loop {
-        let key = secret("anthropic api key (hidden): ");
-        print!("checking... ");
-        std::io::stdout().flush().unwrap();
+        let key: String = cliclack::password("anthropic api key")
+            .mask('•')
+            .interact()
+            .unwrap_or_else(|_| cancel());
+        let key = key.trim().to_string();
+
+        let spinner = cliclack::spinner();
+        spinner.start("checking key...");
 
         let body = json!({
             "model": ANTHROPIC_MODEL,
@@ -92,78 +108,81 @@ async fn anthropic() -> Config {
 
         match res {
             Ok(res) if res.status().is_success() => {
-                println!("works");
+                spinner.stop("key works");
                 return Config {
                     provider: "anthropic".to_string(),
                     model: ANTHROPIC_MODEL.to_string(),
                     key,
                 };
             }
-            Ok(res) => println!("that key didn't work ({}), try again", res.status()),
-            Err(err) => println!("couldn't reach anthropic ({}), try again", err),
+            Ok(res) => spinner.error(format!("that key didn't work ({}), try again", res.status())),
+            Err(err) => spinner.error(format!("couldn't reach anthropic ({}), try again", err)),
         }
     }
 }
 
 fn openrouter() -> Config {
-    let key = secret("openrouter api key (hidden): ");
-    println!("copy a model id from openrouter.ai/models, e.g. a claude, gpt or gemini model");
-    let model = ask("model id: ");
+    let key: String = cliclack::password("openrouter api key")
+        .mask('•')
+        .interact()
+        .unwrap_or_else(|_| cancel());
+
+    let model: String = cliclack::input("model id")
+        .placeholder("copy one from openrouter.ai/models")
+        .interact()
+        .unwrap_or_else(|_| cancel());
 
     Config {
         provider: "openrouter".to_string(),
-        model,
-        key,
+        model: model.trim().to_string(),
+        key: key.trim().to_string(),
     }
 }
 
-async fn ollama() -> Option<Config> {
-    let res = reqwest::get("http://localhost:11434/api/tags").await;
-    let Ok(res) = res else {
-        println!("can't find ollama. open the ollama app (or run `ollama serve`) and try again.");
-        return None;
+async fn ollama() -> Config {
+    let spinner = cliclack::spinner();
+    spinner.start("looking for ollama...");
+
+    let Some(models) = ollama_models().await else {
+        spinner.error("can't find ollama. open the ollama app (or run `ollama serve`) and try again");
+        cancel()
     };
-
-    let tags: Value = res.json().await.ok()?;
-    let models: Vec<String> = tags["models"]
-        .as_array()?
-        .iter()
-        .filter_map(|m| m["name"].as_str().map(|s| s.to_string()))
-        .collect();
-
     if models.is_empty() {
-        println!("ollama has no models yet. try `ollama pull qwen3` then run setup again.");
-        return None;
+        spinner.error("ollama has no models yet. run `ollama pull qwen3` first");
+        cancel()
     }
+    spinner.stop(format!("found {} models", models.len()));
 
-    println!("\nyour models (pick one that's good at tool use, like qwen3 or llama3.1):");
-    for (i, name) in models.iter().enumerate() {
-        println!("  {}. {}", i + 1, name);
+    let mut menu = cliclack::select("pick a model (one that's good at tool use, like qwen3)");
+    for name in &models {
+        menu = menu.item(name.clone(), name, "");
     }
+    let model = menu.interact().unwrap_or_else(|_| cancel());
 
-    let model = loop {
-        let picked = ask("pick a number: ");
-        match picked.parse::<usize>() {
-            Ok(n) if n >= 1 && n <= models.len() => break models[n - 1].clone(),
-            _ => println!("type a number from the list"),
-        }
-    };
-
-    Some(Config {
+    Config {
         provider: "ollama".to_string(),
         model,
         key: String::new(),
-    })
+    }
 }
 
-fn ask(text: &str) -> String {
-    print!("{}", text);
-    std::io::stdout().flush().unwrap();
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line).unwrap();
-    line.trim().to_string()
+async fn ollama_models() -> Option<Vec<String>> {
+    let tags: Value = reqwest::get("http://localhost:11434/api/tags")
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+
+    let names = tags["models"]
+        .as_array()?
+        .iter()
+        .filter_map(|m| m["name"].as_str().map(String::from))
+        .collect();
+    Some(names)
 }
 
-fn secret(text: &str) -> String {
-    rpassword::prompt_password(text).unwrap().trim().to_string()
+fn cancel<T>() -> T {
+    let _ = cliclack::outro_cancel("setup cancelled");
+    std::process::exit(1)
 }
