@@ -1,6 +1,7 @@
 ## octoport
 
 <img width="684" height="465" alt="Screenshot 2026-12-21 at 3 24 59 pm" src="https://github.com/user-attachments/assets/5cba812e-fe80-4f3b-8066-a3fe3a9a7e8f" />
+
 (octoport showing text on a headless rpi environment connected to a dumb tv)
 
 is a cool repository that allows agents (ollama, claude apis or openrouter apis) to access and code hardware that you plug in to whatever hardware is running the agent.
