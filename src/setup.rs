@@ -2,8 +2,6 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-const ANTHROPIC_MODEL: &str = "claude-sonnet-5-5";
-
 pub struct Config {
     pub provider: String,
     pub model: String,
@@ -82,19 +80,23 @@ pub async fn run() -> Config {
 
 async fn anthropic() -> Config {
     let client = reqwest::Client::new();
+    let mut model = claude_model();
+    let mut key = String::new();
 
     loop {
-        let key: String = cliclack::password("anthropic api key")
-            .mask('•')
-            .interact()
-            .unwrap_or_else(|_| cancel());
-        let key = key.trim().to_string();
+        if key.is_empty() {
+            let typed: String = cliclack::password("anthropic api key")
+                .mask('•')
+                .interact()
+                .unwrap_or_else(|_| cancel());
+            key = typed.trim().to_string();
+        }
 
         let spinner = cliclack::spinner();
         spinner.start("checking key...");
 
         let body = json!({
-            "model": ANTHROPIC_MODEL,
+            "model": model,
             "max_tokens": 5,
             "messages": [{ "role": "user", "content": "hi" }],
         });
@@ -111,14 +113,45 @@ async fn anthropic() -> Config {
                 spinner.stop("key works");
                 return Config {
                     provider: "anthropic".to_string(),
-                    model: ANTHROPIC_MODEL.to_string(),
+                    model,
                     key,
                 };
             }
-            Ok(res) => spinner.error(format!("that key didn't work ({}), try again", res.status())),
-            Err(err) => spinner.error(format!("couldn't reach anthropic ({}), try again", err)),
+            Ok(res) if res.status() == 404 => {
+                spinner.error(format!("can't find a model called {}, pick again", model));
+                model = claude_model();
+            }
+            Ok(res) => {
+                spinner.error(format!("that key didn't work ({}), try again", res.status()));
+                key.clear();
+            }
+            Err(err) => {
+                spinner.error(format!("couldn't reach anthropic ({}), try again", err));
+                key.clear();
+            }
         }
     }
+}
+
+fn claude_model() -> String {
+    let picked: &str = cliclack::select("pick a claude model")
+        .item("claude-sonnet-5-5", "sonnet 5.5", "fast and smart, the default")
+        .item("claude-opus-5-5", "opus 5.5", "smarter, slower, costs more")
+        .item("claude-fable-5-2", "fable 5.2", "the smartest, costs the most")
+        .item("claude-haiku-5-5", "haiku 5.5", "fastest and cheapest")
+        .item("other", "other", "type a model id")
+        .interact()
+        .unwrap_or_else(|_| cancel());
+
+    if picked != "other" {
+        return picked.to_string();
+    }
+
+    let typed: String = cliclack::input("model id")
+        .placeholder("like claude-sonnet-5-5")
+        .interact()
+        .unwrap_or_else(|_| cancel());
+    typed.trim().to_string()
 }
 
 async fn openrouter() -> Config {

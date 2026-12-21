@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -7,6 +8,8 @@ use tokio::io::{BufReader, Lines, Stdin};
 use crate::setup::Config;
 
 pub type Input = Lines<BufReader<Stdin>>;
+
+static NO_THINKING: AtomicBool = AtomicBool::new(false);
 
 fn system(config: &Config) -> String {
     let os = match std::env::consts::OS {
@@ -25,9 +28,12 @@ fn system(config: &Config) -> String {
     format!(
         "you are octoport. octoport is an open source program that lets an ai control the hardware plugged into a computer. you are that ai. under the hood you're {model}, through {provider}.
 
-you're running on {os} ({arch}). the user talks to you in a terminal.
+you're running on {os} ({arch}). the user talks to you in a terminal. here's what this computer has, checked just now:
+{profile}
 
-every user message starts with a list of the usb devices plugged in right now. octoport made that list, so trust it. don't run scripts to look for usb devices. if it says none, nothing is plugged in over usb.
+all the normal commands work. some devices say which program or python package they need and whether it's installed. if something you need isn't installed, don't try to use it: tell the user the install command (with the package manager above, or pip3 for python packages) and ask if they want you to run it.
+
+every user message starts with the usb devices plugged in right now and the serial ports. octoport made that list, so trust it. don't run scripts to look for usb devices. if it says none, nothing is plugged in over usb. some devices come with a note in brackets saying what they are and how to talk to them, follow it.
 
 only use the run tool when the user wants something done on the computer or with a device. for greetings, chat, or questions about you, just answer in words, no tools.
 
@@ -37,6 +43,7 @@ if asked what you are or what you can do: you're octoport, you can see what's pl
 
 keep replies to one or two short sentences.",
         arch = std::env::consts::ARCH,
+        profile = crate::profile::get().details,
         model = config.model,
         provider = config.provider,
     )
@@ -78,6 +85,12 @@ async fn anthropic_step(client: &reqwest::Client, config: &Config, history: &mut
         "messages": history,
     });
 
+    // thinking
+    let mut body = body;
+    if !NO_THINKING.load(Ordering::Relaxed) {
+        body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+    }
+
     let request = client
         .post("https://api.anthropic.com/v1/messages")
         .header("x-api-key", &config.key)
@@ -95,6 +108,9 @@ async fn anthropic_step(client: &reqwest::Client, config: &Config, history: &mut
             if block["type"] == "text" {
                 println!();
             }
+            if block["type"] == "thinking" {
+                show("\n\x1b[2m");
+            }
             blocks.push(block);
             partial.push(String::new());
         }
@@ -102,10 +118,24 @@ async fn anthropic_step(client: &reqwest::Client, config: &Config, history: &mut
             let i = event["index"].as_u64().unwrap_or(0) as usize;
             let delta = &event["delta"];
             if let Some(text) = delta["text"].as_str() {
-                show(text);
                 if let Some(block) = blocks.get_mut(i) {
                     let old = block["text"].as_str().unwrap_or("").to_string();
+                    // trim
+                    let text = if old.is_empty() { text.trim_start() } else { text };
+                    show(text);
                     block["text"] = json!(old + text);
+                }
+            }
+            // thinking
+            if let Some(thought) = delta["thinking"].as_str() {
+                show(thought);
+                if let Some(block) = blocks.get_mut(i) {
+                    append(block, "thinking", thought);
+                }
+            }
+            if let Some(signature) = delta["signature"].as_str() {
+                if let Some(block) = blocks.get_mut(i) {
+                    append(block, "signature", signature);
                 }
             }
             if let Some(json_part) = delta["partial_json"].as_str() {
@@ -117,10 +147,11 @@ async fn anthropic_step(client: &reqwest::Client, config: &Config, history: &mut
         Some("content_block_stop") => {
             let i = event["index"].as_u64().unwrap_or(0) as usize;
             if let Some(block) = blocks.get_mut(i) {
-                if block["type"] == "tool_use" {
-                    block["input"] = serde_json::from_str(&partial[i]).unwrap_or(json!({}));
-                } else {
-                    println!("\n");
+                match block["type"].as_str() {
+                    Some("tool_use") => block["input"] = serde_json::from_str(&partial[i]).unwrap_or(json!({})),
+                    Some("thinking") => show("\x1b[0m\n"),
+                    Some("text") => println!("\n"),
+                    _ => {}
                 }
             }
         }
@@ -135,6 +166,10 @@ async fn anthropic_step(client: &reqwest::Client, config: &Config, history: &mut
     .await;
 
     if let Some(err) = result.err().or(error) {
+        // fallback
+        if err.contains("thinking") && !NO_THINKING.swap(true, Ordering::Relaxed) {
+            return true;
+        }
         println!("api error: {}", err);
         history.clear();
         return false;
@@ -144,6 +179,8 @@ async fn anthropic_step(client: &reqwest::Client, config: &Config, history: &mut
         println!("[reply got cut off: max_tokens]");
     }
 
+    // unsigned
+    blocks.retain(|block| block["type"] != "thinking" || !block["signature"].as_str().unwrap_or("").is_empty());
     history.push(json!({ "role": "assistant", "content": blocks }));
 
     let mut results = Vec::new();
@@ -363,6 +400,11 @@ async fn stream(request: reqwest::RequestBuilder, mut on_event: impl FnMut(Value
     }
 
     Ok(())
+}
+
+fn append(block: &mut Value, field: &str, more: &str) {
+    let old = block[field].as_str().unwrap_or("").to_string();
+    block[field] = json!(old + more);
 }
 
 fn show(text: &str) {

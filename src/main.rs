@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod agent;
+mod devices;
+mod profile;
 mod setup;
 mod usb;
 
@@ -27,17 +30,18 @@ async fn main() {
     match nusb::list_devices().await {
         Ok(list) => {
             for dev in list {
-                let name = usb::describe(&dev, &ids);
-                println!("  {}", name);
-                devices.lock().unwrap().insert(dev.id(), name);
+                let device = usb::describe(&dev, &ids);
+                println!("  {}", device.name);
+                devices.lock().unwrap().insert(dev.id(), device);
             }
         }
         Err(err) => println!("  can't read usb devices ({})", err),
     }
 
     // watch
+    let (plug_tx, mut plug_rx) = tokio::sync::mpsc::unbounded_channel();
     let watched = devices.clone();
-    std::thread::spawn(move || usb::watch(watched, ids));
+    std::thread::spawn(move || usb::watch(watched, ids, plug_tx));
 
     let client = reqwest::Client::new();
     let mut history: Vec<Value> = Vec::new();
@@ -47,14 +51,33 @@ async fn main() {
 
     loop {
         agent::prompt("> ");
-        let Some(line) = input.next_line().await.unwrap() else { break };
-        if line.trim().is_empty() {
-            continue;
-        }
 
-        let plugged: Vec<String> = devices.lock().unwrap().values().cloned().collect();
-        let list = if plugged.is_empty() { "none".to_string() } else { plugged.join("\n") };
-        let message = format!("usb devices plugged in:\n{}\n\nuser:\n{}", list, line);
+        let message = tokio::select! {
+            line = input.next_line() => {
+                let Some(line) = line.unwrap() else { break };
+                if line.trim().chars().all(|c| c.is_control()) {
+                    continue;
+                }
+                format!("{}\n\nuser:\n{}", context(&devices), line)
+            }
+            Some(first) = plug_rx.recv() => {
+                // settle
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let mut new = vec![first.line()];
+                while let Ok(more) = plug_rx.try_recv() {
+                    new.push(more.line());
+                }
+                format!(
+                    "{}\n\njust plugged in (octoport noticed this, the user didn't type anything):\n{}\n\n\
+                    in one short sentence, say what it is and suggest one useful or fun thing to do with it. \
+                    ask before doing it. don't run any tools yet.",
+                    context(&devices),
+                    new.join("\n")
+                )
+            }
+        };
+
+        profile::refresh();
         history.push(json!({ "role": "user", "content": message }));
 
         // agent
@@ -64,4 +87,12 @@ async fn main() {
             }
         }
     }
+}
+
+fn context(devices: &usb::Devices) -> String {
+    let plugged: Vec<String> = devices.lock().unwrap().values().map(|device| device.line()).collect();
+    let list = if plugged.is_empty() { "none".to_string() } else { plugged.join("\n") };
+    let ports = profile::serial_ports();
+    let ports = if ports.is_empty() { "none".to_string() } else { ports.join(", ") };
+    format!("usb devices plugged in:\n{}\n\nserial ports: {}", list, ports)
 }

@@ -3,17 +3,38 @@ use std::sync::{Arc, Mutex};
 
 use futures_lite::stream;
 use nusb::hotplug::HotplugEvent;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::devices;
 
 const IDS: &[u8] = include_bytes!("../usb.ids");
 
-pub type Devices = Arc<Mutex<HashMap<nusb::DeviceId, String>>>;
+pub type Devices = Arc<Mutex<HashMap<nusb::DeviceId, Device>>>;
+
+#[derive(Clone)]
+pub struct Device {
+    pub name: String,
+    pub vid: u16,
+    pub pid: u16,
+    pub kinds: Vec<&'static str>,
+    pub boring: bool,
+}
+
+impl Device {
+    pub fn line(&self) -> String {
+        match devices::hint(self.vid, self.pid, &self.kinds) {
+            Some(hint) => format!("{} ({})", self.name, hint),
+            None => self.name.clone(),
+        }
+    }
+}
 
 pub struct UsbIds {
     vendors: HashMap<u16, String>,
     products: HashMap<(u16, u16), String>,
 }
 
-pub fn watch(devices: Devices, ids: UsbIds) {
+pub fn watch(devices: Devices, ids: UsbIds, plugged: UnboundedSender<Device>) {
     let Ok(watcher) = nusb::watch_devices() else {
         println!("  can't watch for usb changes");
         return;
@@ -22,20 +43,26 @@ pub fn watch(devices: Devices, ids: UsbIds) {
     for event in stream::block_on(watcher) {
         match event {
             HotplugEvent::Connected(dev) => {
-                let name = describe(&dev, &ids);
-                println!("\n+ {}", name);
-                devices.lock().unwrap().insert(dev.id(), name);
+                let device = describe(&dev, &ids);
+                println!("\n+ {}", device.name);
+                devices.lock().unwrap().insert(dev.id(), device.clone());
+                if device.boring {
+                    crate::agent::prompt("> ");
+                } else {
+                    let _ = plugged.send(device);
+                }
             }
             HotplugEvent::Disconnected(id) => {
-                if let Some(name) = devices.lock().unwrap().remove(&id) {
-                    println!("\n- {}", name);
+                if let Some(device) = devices.lock().unwrap().remove(&id) {
+                    println!("\n- {}", device.name);
+                    crate::agent::prompt("> ");
                 }
             }
         }
     }
 }
 
-pub fn describe(dev: &nusb::DeviceInfo, ids: &UsbIds) -> String {
+pub fn describe(dev: &nusb::DeviceInfo, ids: &UsbIds) -> Device {
     let vid = dev.vendor_id();
     let pid = dev.product_id();
 
@@ -52,7 +79,14 @@ pub fn describe(dev: &nusb::DeviceInfo, ids: &UsbIds) -> String {
         },
     };
 
-    format!("{:04x}:{:04x} {} - {} [{}]", vid, pid, maker, product, kinds(dev).join(", "))
+    let kinds = kinds(dev);
+    Device {
+        name: format!("{:04x}:{:04x} {} - {} [{}]", vid, pid, maker, product, kinds.join(", ")),
+        vid,
+        pid,
+        boring: devices::boring(&kinds),
+        kinds,
+    }
 }
 
 fn kinds(dev: &nusb::DeviceInfo) -> Vec<&'static str> {
