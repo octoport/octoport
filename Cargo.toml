@@ -1,7 +1,11 @@
 [package]
 name = "octoport"
-version = "0.1.0"
+version = "0.1.0-alpha"
 edition = "2024"
+description = "let an ai control the hardware plugged into your computer"
+license = "MIT"
+repository = "https://github.com/octoport/octoport"
+homepage = "https://github.com/octoport/octoport"
 
 [dependencies]
 cliclack = "0.5.8"
@@ -10,3 +14,8 @@ nusb = "0.2.9"
 reqwest = { version = "0.13.5", features = ["json"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["full"] }
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
