@@ -71,7 +71,7 @@ pub async fn run() -> Config {
 
     let config = match provider {
         "anthropic" => anthropic().await,
-        "openrouter" => openrouter(),
+        "openrouter" => openrouter().await,
         _ => ollama().await,
     };
 
@@ -121,21 +121,50 @@ async fn anthropic() -> Config {
     }
 }
 
-fn openrouter() -> Config {
-    let key: String = cliclack::password("openrouter api key")
-        .mask('•')
-        .interact()
-        .unwrap_or_else(|_| cancel());
+async fn openrouter() -> Config {
+    let client = reqwest::Client::new();
 
-    let model: String = cliclack::input("model id")
-        .placeholder("copy one from openrouter.ai/models")
-        .interact()
-        .unwrap_or_else(|_| cancel());
+    loop {
+        let key: String = cliclack::password("openrouter api key")
+            .mask('•')
+            .interact()
+            .unwrap_or_else(|_| cancel());
 
-    Config {
-        provider: "openrouter".to_string(),
-        model: model.trim().to_string(),
-        key: key.trim().to_string(),
+        let model: String = cliclack::input("model id")
+            .placeholder("copy one from openrouter.ai/models")
+            .interact()
+            .unwrap_or_else(|_| cancel());
+
+        let key = key.trim().to_string();
+        let model = model.trim().to_string();
+
+        let spinner = cliclack::spinner();
+        spinner.start("checking key and model...");
+
+        let body = json!({
+            "model": model,
+            "max_tokens": 5,
+            "messages": [{ "role": "user", "content": "hi" }],
+        });
+        let res = client
+            .post("https://openrouter.ai/api/v1/chat/completions")
+            .bearer_auth(&key)
+            .json(&body)
+            .send()
+            .await;
+
+        match res {
+            Ok(res) if res.status().is_success() => {
+                spinner.stop("works");
+                return Config {
+                    provider: "openrouter".to_string(),
+                    model,
+                    key,
+                };
+            }
+            Ok(res) => spinner.error(format!("that didn't work ({}), check the key and model id", res.status())),
+            Err(err) => spinner.error(format!("couldn't reach openrouter ({}), try again", err)),
+        }
     }
 }
 
@@ -185,4 +214,22 @@ async fn ollama_models() -> Option<Vec<String>> {
 fn cancel<T>() -> T {
     let _ = cliclack::outro_cancel("setup cancelled");
     std::process::exit(1)
+}
+
+// preload
+pub async fn warm(model: &str) {
+    let spinner = cliclack::spinner();
+    spinner.start(format!("loading {}...", model));
+
+    let res = reqwest::Client::new()
+        .post("http://localhost:11434/api/generate")
+        .json(&json!({ "model": model, "keep_alive": "30m" }))
+        .send()
+        .await;
+
+    match res {
+        Ok(res) if res.status().is_success() => spinner.stop(format!("{} loaded", model)),
+        Ok(res) => spinner.error(format!("couldn't load {} ({})", model, res.status())),
+        Err(_) => spinner.error("can't reach ollama. open the ollama app (or run `ollama serve`)"),
+    }
 }

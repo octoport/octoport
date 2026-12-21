@@ -14,7 +14,12 @@ pub struct UsbIds {
 }
 
 pub fn watch(devices: Devices, ids: UsbIds) {
-    for event in stream::block_on(nusb::watch_devices().unwrap()) {
+    let Ok(watcher) = nusb::watch_devices() else {
+        println!("  can't watch for usb changes");
+        return;
+    };
+
+    for event in stream::block_on(watcher) {
         match event {
             HotplugEvent::Connected(dev) => {
                 let name = describe(&dev, &ids);

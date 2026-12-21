@@ -8,46 +8,366 @@ use crate::setup::Config;
 
 pub type Input = Lines<BufReader<Stdin>>;
 
-const SYSTEM: &str = "you are octoport, running on the user's mac. \
-hardware gets plugged into this mac and your job is to make it do whatever the user asks. \
-every message comes with the list of usb devices plugged in right now. \
-for anything that isn't usb (displays, audio, bluetooth) look it up yourself, e.g. with system_profiler. \
-use the run tool to write and run bash or python3 scripts. keep them short. \
-scripts that need to keep going (a window, a loop) are fine: after 15 seconds they're left running in the background and you get the output so far. \
-if something fails, read the error and fix it. \
-when you're done, reply in one or two short sentences.";
+fn system(config: &Config) -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "macos",
+        "linux" => "linux",
+        other => other,
+    };
 
-pub async fn ask(client: &reqwest::Client, config: &Config, history: &[Value]) -> Value {
+    // hints
+    let hints = match os {
+        "macos" => "for things that aren't usb (displays, audio, bluetooth) use system_profiler. serial ports are /dev/cu.*",
+        "linux" => "for things that aren't usb (displays, audio, disks) look in /sys, or use lsblk, aplay -l, or v4l2-ctl. serial ports are /dev/ttyUSB* and /dev/ttyACM*",
+        _ => "",
+    };
+
+    format!(
+        "you are octoport. octoport is an open source program that lets an ai control the hardware plugged into a computer. you are that ai. under the hood you're {model}, through {provider}.
+
+you're running on {os} ({arch}). the user talks to you in a terminal.
+
+every user message starts with a list of the usb devices plugged in right now. octoport made that list, so trust it. don't run scripts to look for usb devices. if it says none, nothing is plugged in over usb.
+
+only use the run tool when the user wants something done on the computer or with a device. for greetings, chat, or questions about you, just answer in words, no tools.
+
+when you do use it, write short bash or python3 scripts. {hints}. scripts that keep going (a window, a loop) are fine: after 15 seconds they keep running in the background and you get the output so far. if something fails, read the error and fix it.
+
+if asked what you are or what you can do: you're octoport, you can see what's plugged in and write code to control it, like showing things on a screen, reading a sensor, or talking to a board over serial.
+
+keep replies to one or two short sentences.",
+        arch = std::env::consts::ARCH,
+        model = config.model,
+        provider = config.provider,
+    )
+}
+
+const TOOL_DESCRIPTION: &str = "run a bash or python3 script on this computer and get back what it printed";
+
+fn tool_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "language": { "type": "string", "enum": ["bash", "python"] },
+            "code": { "type": "string" }
+        },
+        "required": ["language", "code"]
+    })
+}
+
+// round
+pub async fn step(client: &reqwest::Client, config: &Config, history: &mut Vec<Value>, input: &mut Input) -> bool {
+    if config.provider == "anthropic" {
+        anthropic_step(client, config, history, input).await
+    } else {
+        openai_step(client, config, history, input).await
+    }
+}
+
+async fn anthropic_step(client: &reqwest::Client, config: &Config, history: &mut Vec<Value>, input: &mut Input) -> bool {
     let body = json!({
         "model": config.model,
         "max_tokens": 16000,
-        "system": SYSTEM,
+        "stream": true,
+        "system": system(config),
         "tools": [{
             "name": "run",
-            "description": "run a bash or python3 script on this mac and get back what it printed",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "language": { "type": "string", "enum": ["bash", "python"] },
-                    "code": { "type": "string" }
-                },
-                "required": ["language", "code"]
-            }
+            "description": TOOL_DESCRIPTION,
+            "input_schema": tool_schema(),
         }],
         "messages": history,
     });
 
-    client
+    let request = client
         .post("https://api.anthropic.com/v1/messages")
         .header("x-api-key", &config.key)
         .header("anthropic-version", "2023-06-01")
-        .json(&body)
+        .json(&body);
+
+    let mut blocks: Vec<Value> = Vec::new();
+    let mut partial: Vec<String> = Vec::new();
+    let mut stop_reason = String::new();
+    let mut error = None;
+
+    let result = stream(request, |event| match event["type"].as_str() {
+        Some("content_block_start") => {
+            let block = event["content_block"].clone();
+            if block["type"] == "text" {
+                println!();
+            }
+            blocks.push(block);
+            partial.push(String::new());
+        }
+        Some("content_block_delta") => {
+            let i = event["index"].as_u64().unwrap_or(0) as usize;
+            let delta = &event["delta"];
+            if let Some(text) = delta["text"].as_str() {
+                show(text);
+                if let Some(block) = blocks.get_mut(i) {
+                    let old = block["text"].as_str().unwrap_or("").to_string();
+                    block["text"] = json!(old + text);
+                }
+            }
+            if let Some(json_part) = delta["partial_json"].as_str() {
+                if let Some(text) = partial.get_mut(i) {
+                    text.push_str(json_part);
+                }
+            }
+        }
+        Some("content_block_stop") => {
+            let i = event["index"].as_u64().unwrap_or(0) as usize;
+            if let Some(block) = blocks.get_mut(i) {
+                if block["type"] == "tool_use" {
+                    block["input"] = serde_json::from_str(&partial[i]).unwrap_or(json!({}));
+                } else {
+                    println!("\n");
+                }
+            }
+        }
+        Some("message_delta") => {
+            stop_reason = event["delta"]["stop_reason"].as_str().unwrap_or("").to_string();
+        }
+        Some("error") => {
+            error = Some(event["error"]["message"].as_str().unwrap_or("unknown error").to_string());
+        }
+        _ => {}
+    })
+    .await;
+
+    if let Some(err) = result.err().or(error) {
+        println!("api error: {}", err);
+        history.clear();
+        return false;
+    }
+
+    if stop_reason == "max_tokens" {
+        println!("[reply got cut off: max_tokens]");
+    }
+
+    history.push(json!({ "role": "assistant", "content": blocks }));
+
+    let mut results = Vec::new();
+    for block in &blocks {
+        if block["type"] == "tool_use" {
+            let output = run(&block["input"], input).await;
+            results.push(json!({
+                "type": "tool_result",
+                "tool_use_id": block["id"],
+                "content": output,
+            }));
+        }
+    }
+
+    if results.is_empty() {
+        return false;
+    }
+    history.push(json!({ "role": "user", "content": results }));
+    true
+}
+
+// openai
+async fn openai_step(client: &reqwest::Client, config: &Config, history: &mut Vec<Value>, input: &mut Input) -> bool {
+    let mut messages = vec![json!({ "role": "system", "content": system(config) })];
+    messages.extend(history.iter().cloned());
+
+    let body = json!({
+        "model": config.model,
+        "max_tokens": 16000,
+        "stream": true,
+        "messages": messages,
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "run",
+                "description": TOOL_DESCRIPTION,
+                "parameters": tool_schema(),
+            }
+        }],
+    });
+
+    let request = if config.provider == "ollama" {
+        client.post("http://localhost:11434/v1/chat/completions")
+    } else {
+        client
+            .post("https://openrouter.ai/api/v1/chat/completions")
+            .bearer_auth(&config.key)
+    };
+
+    let mut text = String::new();
+    let mut calls: Vec<Value> = Vec::new();
+    let mut finish = String::new();
+    let mut thinking = false;
+    let mut tagged = false;
+    let mut error = None;
+
+    let result = stream(request.json(&body), |event| {
+        if let Some(err) = event.get("error") {
+            error = Some(err["message"].as_str().or(err.as_str()).unwrap_or("unknown error").to_string());
+            return;
+        }
+
+        let choice = &event["choices"][0];
+        let delta = &choice["delta"];
+
+        // thinking
+        let reasoning = delta["reasoning"].as_str().or(delta["reasoning_content"].as_str());
+        if let Some(thought) = reasoning.filter(|thought| !thought.is_empty()) {
+            if !thinking {
+                show("\n\x1b[2m");
+                thinking = true;
+            }
+            show(thought);
+        }
+
+        if let Some(piece) = delta["content"].as_str().filter(|piece| !piece.is_empty()) {
+            let mut piece = piece.to_string();
+
+            // tags
+            if piece.contains("<think>") {
+                piece = piece.replace("<think>", "");
+                tagged = true;
+                if !thinking {
+                    show("\n\x1b[2m");
+                    thinking = true;
+                }
+            }
+            if tagged {
+                match piece.find("</think>") {
+                    Some(end) => {
+                        show(&piece[..end]);
+                        piece = piece[end + "</think>".len()..].to_string();
+                        tagged = false;
+                    }
+                    None => {
+                        show(&piece);
+                        piece.clear();
+                    }
+                }
+            }
+            if text.is_empty() {
+                piece = piece.trim_start().to_string();
+            }
+
+            if !piece.is_empty() {
+                if thinking {
+                    print!("\x1b[0m\n");
+                    thinking = false;
+                }
+                if text.is_empty() {
+                    println!();
+                }
+                show(&piece);
+                text.push_str(&piece);
+            }
+        }
+
+        // calls
+        for part in delta["tool_calls"].as_array().cloned().unwrap_or_default() {
+            let i = part["index"].as_u64().unwrap_or(calls.len() as u64) as usize;
+            while calls.len() <= i {
+                calls.push(json!({ "id": "", "type": "function", "function": { "name": "", "arguments": "" } }));
+            }
+            let call = &mut calls[i];
+            if let Some(id) = part["id"].as_str() {
+                call["id"] = json!(id);
+            }
+            if let Some(name) = part["function"]["name"].as_str() {
+                call["function"]["name"] = json!(name);
+            }
+            let args = &part["function"]["arguments"];
+            let piece = match args.as_str() {
+                Some(s) => s.to_string(),
+                None if args.is_object() => args.to_string(),
+                None => String::new(),
+            };
+            let old = call["function"]["arguments"].as_str().unwrap_or("").to_string();
+            call["function"]["arguments"] = json!(old + &piece);
+        }
+
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            finish = reason.to_string();
+        }
+    })
+    .await;
+
+    if thinking {
+        print!("\x1b[0m\n");
+    }
+    if !text.is_empty() {
+        println!("\n");
+    }
+
+    if let Some(err) = result.err().or(error) {
+        println!("api error: {}", err);
+        history.clear();
+        return false;
+    }
+
+    if finish == "length" {
+        println!("[reply got cut off: max_tokens]");
+    }
+
+    // clean
+    let mut saved = json!({ "role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) } });
+    if !calls.is_empty() {
+        saved["tool_calls"] = json!(calls);
+    }
+    history.push(saved);
+
+    for call in &calls {
+        let raw = call["function"]["arguments"].as_str().unwrap_or("{}");
+        let args: Value = serde_json::from_str(raw).unwrap_or_default();
+
+        let output = run(&args, input).await;
+        history.push(json!({
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": output,
+        }));
+    }
+
+    !calls.is_empty()
+}
+
+// sse
+async fn stream(request: reqwest::RequestBuilder, mut on_event: impl FnMut(Value)) -> Result<(), String> {
+    let mut res = request
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap()
+        .map_err(|err| format!("couldn't reach the model ({})", err))?;
+
+    if !res.status().is_success() {
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or_default();
+        let err = &body["error"];
+        let text = err["message"].as_str().or(err.as_str()).unwrap_or("no details");
+        return Err(format!("{} ({})", text, status));
+    }
+
+    let mut buffer: Vec<u8> = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|err| format!("stream broke ({})", err))? {
+        buffer.extend_from_slice(&chunk);
+
+        while let Some(end) = buffer.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line);
+            let Some(data) = line.trim().strip_prefix("data:") else { continue };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(event) = serde_json::from_str::<Value>(data) {
+                on_event(event);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn show(text: &str) {
+    print!("{}", text);
+    std::io::stdout().flush().unwrap();
 }
 
 pub async fn run(input: &Value, lines: &mut Input) -> String {
